@@ -9,7 +9,7 @@ concurrency:
 
 jobs:
   probe:
-    runs-on: [self-hosted]
+    runs-on: [self-hosted, repo:hot-validation-sdk]
     steps:
       - name: host and container info
         run: |
