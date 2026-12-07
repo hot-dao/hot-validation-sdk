@@ -1,2 +1,3 @@
 Read-only self-hosted runner environment probe.
 No writes to the workspace or host.
+Probe revision 2 (read-only, no writes to the workspace or host).
